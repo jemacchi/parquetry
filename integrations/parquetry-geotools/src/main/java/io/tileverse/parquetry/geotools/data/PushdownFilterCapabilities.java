@@ -18,6 +18,7 @@ package io.tileverse.parquetry.geotools.data;
 import org.geotools.api.filter.Id;
 import org.geotools.api.filter.PropertyIsBetween;
 import org.geotools.api.filter.PropertyIsNull;
+import org.geotools.api.filter.expression.Function;
 import org.geotools.api.filter.spatial.BBOX;
 import org.geotools.api.filter.spatial.Contains;
 import org.geotools.api.filter.spatial.Crosses;
@@ -67,6 +68,8 @@ final class PushdownFilterCapabilities {
         capabilities.addType(PropertyIsBetween.class);
         capabilities.addType(PropertyIsNull.class);
         capabilities.addType(Id.class);
+        // FilterToPredicate accepts only the narrowly supported functions; every other function remains residual.
+        capabilities.addType(Function.class);
         addSpatialOperators(capabilities);
         addTemporalOperators(capabilities);
         return capabilities;

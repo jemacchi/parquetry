@@ -41,15 +41,19 @@ public final class BboxCoverings {
      */
     public static Optional<BboxCovering> coveringOf(
             ColumnPath geometryColumn, ParquetSchema schema, GeoParquetMetadata geo) {
+        return nativeCoveringOf(geometryColumn, schema, geo)
+                .or(() -> conventionalCovering(geometryColumn, schema, geo));
+    }
+
+    /** A covering explicitly declared in GeoParquet metadata, excluding legacy name-based discovery. */
+    public static Optional<BboxCovering> nativeCoveringOf(
+            ColumnPath geometryColumn, ParquetSchema schema, GeoParquetMetadata geo) {
         GeoColumn geoColumn = geo.columns().get(geometryColumn.dot());
         if (geoColumn == null) {
             return Optional.empty();
         }
         Optional<BboxCovering> declared = geoColumn.covering().map(Covering::bbox);
-        if (declared.isPresent()) {
-            return declared.filter(covering -> leavesArePrimitive(schema, covering));
-        }
-        return conventionalCovering(geometryColumn, schema, geo);
+        return declared.filter(covering -> leavesArePrimitive(schema, covering));
     }
 
     /** The conventional {@code bbox} struct, when the schema has it and {@code geometryColumn} is the primary one. */

@@ -27,9 +27,12 @@ import java.util.stream.Stream;
 
 import io.tileverse.parquetry.columnar.BatchMaterializer;
 import io.tileverse.parquetry.columnar.BatchRows;
+import io.tileverse.parquetry.columnar.LongVector;
 import io.tileverse.parquetry.columnar.ParquetRecordBatch;
 import io.tileverse.parquetry.filter.Predicate;
 import io.tileverse.parquetry.filter.Projection;
+import io.tileverse.parquetry.filter.RowPositionSet;
+import io.tileverse.parquetry.filter.RowRanges;
 import io.tileverse.parquetry.filter.explain.ExplainPlan;
 import io.tileverse.parquetry.filter.explain.RowGroupOutcome;
 import io.tileverse.parquetry.filter.explain.RowGroupPlan;
@@ -43,6 +46,7 @@ import io.tileverse.parquetry.internal.read.DecryptionKeyRetriever;
 import io.tileverse.parquetry.internal.read.LearnedPageIndexes;
 import io.tileverse.parquetry.internal.read.MaskedScan;
 import io.tileverse.parquetry.internal.read.ParallelDecodeCoordinator;
+import io.tileverse.parquetry.internal.read.RetainedRowGroupChunks;
 import io.tileverse.parquetry.internal.read.RowGroupChunks;
 import io.tileverse.parquetry.internal.read.RowGroupSurvivor;
 import io.tileverse.parquetry.internal.read.RowPositionColumn;
@@ -56,6 +60,7 @@ import io.tileverse.parquetry.schema.ColumnPath;
 import io.tileverse.parquetry.schema.ParquetSchema;
 import io.tileverse.parquetry.schema.StandardLists;
 import io.tileverse.parquetry.schema.geo.geoparquet.GeometryColumns;
+import io.tileverse.parquetry.schema.geo.geoparquet.SpatialCoveringOverrides;
 
 import lombok.NonNull;
 
@@ -89,6 +94,8 @@ public final class ParquetFileReader {
     private final FooterMetadata footer;
     private final ReadPlanner readPlanner;
     private final SpatialReadGates spatialReadGates;
+    private final SpatialCoveringOverrides spatialCoverings;
+    private final ParquetRuntime runtime;
 
     // Held for an encrypted file; the footer-decryption path that reads it is not wired in yet.
     @SuppressWarnings("java:S1068")
@@ -98,8 +105,12 @@ public final class ParquetFileReader {
             ByteRangeSource source,
             FooterMetadata footerMetadata,
             ParquetRuntime runtime,
-            Optional<DecryptionKeyRetriever> decryptionKeyRetriever) {
+            Optional<DecryptionKeyRetriever> decryptionKeyRetriever,
+            SpatialCoveringOverrides spatialCoverings) {
         this.footer = footerMetadata;
+        this.runtime = runtime;
+        spatialCoverings.validate(footer.fileSchema(), footer.geoMetadata());
+        this.spatialCoverings = spatialCoverings;
         this.spatialReadGates = new SpatialReadGates(
                 footer.primaryGeometry(), footer.spatialBounds(), footer.fileSchema(), footer.geoMetadata());
         ReadResources readResources = new ReadResources(source, footer.fileSchema(), runtime);
@@ -115,7 +126,7 @@ public final class ParquetFileReader {
      * Optional.empty())}.
      */
     public static ParquetFileReader open(@NonNull ByteRangeSource source) {
-        return open(source, ParquetRuntime.defaultRuntime(), Optional.empty());
+        return open(source, ParquetRuntime.defaultRuntime(), Optional.empty(), SpatialCoveringOverrides.NONE);
     }
 
     /**
@@ -127,8 +138,16 @@ public final class ParquetFileReader {
             @NonNull ByteRangeSource source,
             @NonNull ParquetRuntime runtime,
             @NonNull Optional<DecryptionKeyRetriever> decryptionKeyRetriever) {
+        return open(source, runtime, decryptionKeyRetriever, SpatialCoveringOverrides.NONE);
+    }
+
+    public static ParquetFileReader open(
+            @NonNull ByteRangeSource source,
+            @NonNull ParquetRuntime runtime,
+            @NonNull Optional<DecryptionKeyRetriever> decryptionKeyRetriever,
+            @NonNull SpatialCoveringOverrides spatialCoverings) {
         FooterMetadata footerMetadata = footerMetadataOf(source, decryptionKeyRetriever);
-        return new ParquetFileReader(source, footerMetadata, runtime, decryptionKeyRetriever);
+        return new ParquetFileReader(source, footerMetadata, runtime, decryptionKeyRetriever, spatialCoverings);
     }
 
     /**
@@ -250,6 +269,10 @@ public final class ParquetFileReader {
         List<RowGroupSurvivor> survivors = plan.survivors();
         ParquetSchema outputSchema = projectionPlan.physicalOutputSchema();
         Optional<MaskedScan> maskedScan = recordLevel ? plan.maskedScan(outputSchema) : Optional.empty();
+        if (maskedScan.isPresent()) {
+            Stream<ParquetRecordBatch> batches = lateMaterializedBatches(plan, projectionPlan, outputSchema, options);
+            return new PlannedRows<>(plan.explainPlan(), BatchRows.rows(batches, materializer));
+        }
         Predicate recordFilter = (recordLevel && maskedScan.isEmpty()) ? plan.recordFilter() : null;
         BatchForm rowsBatchForm = maskedScan.isPresent() ? BatchForm.LEVELS : rowsForm(recordFilter);
         DecodeShape.SpatialPlanning spatialPlanning = new DecodeShape.SpatialPlanning(rawPredicate, outputSchema);
@@ -301,7 +324,7 @@ public final class ParquetFileReader {
      * geometry. A file without covering keeps its spatial leaf for the record-level WKB path.
      */
     private Predicate lowerSpatialPredicates(Predicate predicate) {
-        return SpatialCoveringRewrite.expand(predicate, footer.fileSchema(), footer.geoMetadata());
+        return SpatialCoveringRewrite.expand(predicate, footer.fileSchema(), footer.geoMetadata(), spatialCoverings);
     }
 
     /**
@@ -642,6 +665,14 @@ public final class ParquetFileReader {
         List<RowGroupSurvivor> survivors = plan.survivors();
         ParquetSchema outputSchema = projectionPlan.physicalOutputSchema();
         Optional<MaskedScan> maskedScan = recordLevel ? plan.maskedScan(outputSchema) : Optional.empty();
+        if (maskedScan.isPresent()) {
+            Stream<ParquetRecordBatch> batches = lateMaterializedBatches(plan, projectionPlan, outputSchema, options);
+            Stream<ParquetRecordBatch> produced =
+                    projectionPlan.needsShaping() ? batches.map(projectionPlan::produce) : batches;
+            ParquetSchema producedSchema = projectionPlan.producedSchema();
+            return new PlannedRows<>(
+                    plan.explainPlan(), produced.map(batch -> materializer.materialize(producedSchema, batch)));
+        }
         Predicate recordFilter = (recordLevel && maskedScan.isEmpty()) ? plan.recordFilter() : null;
         Optional<SpatialDecimationGate> leafGate = spatialReadGates.leafGate(options);
         // A masked scan still narrows: a MATCHED row group takes the full-decode driver, whose batches expose the scan
@@ -661,6 +692,204 @@ public final class ParquetFileReader {
         ParquetSchema producedSchema = projectionPlan.producedSchema();
         return new PlannedRows<>(
                 plan.explainPlan(), produced.map(batch -> materializer.materialize(producedSchema, batch)));
+    }
+
+    /**
+     * Executes a record-filtered read in two physical phases per row group. The first phase fetches only predicate
+     * leaves and synthesizes original file positions. An empty result advances without touching output-only chunks; a
+     * non-empty result becomes the row mask of an output-only fetch. Keeping the phases inside one row group bounds
+     * retained selection state and makes closing the returned stream close the currently active output coordinator.
+     */
+    private Stream<ParquetRecordBatch> lateMaterializedBatches(
+            ReadPlan predicatePlan, ProjectionPlan outputPlan, ParquetSchema outputSchema, ReadOptions options) {
+        ColumnPath position = lateMaterializationPositionColumn();
+        LinkedHashSet<Projection.Column> positionColumns = new LinkedHashSet<>();
+        positionColumns.add(new Projection.Column.RowPosition(position, 0L));
+        Projection positionProjection = Projection.of(positionColumns);
+        ProjectionPlan positionPlan =
+                ProjectionPlan.resolve(footer.fileSchema(), positionProjection, predicatePlan.normalized(), true);
+
+        // Re-plan against predicate leaves only. The original plan included output leaves in its scan projection,
+        // which is precisely the eager physical acquisition this path must avoid.
+        ReadPlan filterOnly =
+                readPlanner.replanForDecode(predicatePlan.normalized(), positionPlan.scanProjection(), predicatePlan);
+        ParquetSchema outputDecodeSchema = physicalPartOf(outputSchema);
+        Set<ColumnPath> sharedLeaves = new LinkedHashSet<>(outputDecodeSchema.leafColumns());
+        sharedLeaves.retainAll(ReadPlanner.physicalColumns(predicatePlan.normalized()));
+        RetainedRowGroupChunks retainedChunks = new RetainedRowGroupChunks(sharedLeaves);
+        Optional<SpatialDecimationGate> leafGate = spatialReadGates.leafGate(options);
+        Stream<ParquetRecordBatch> batches = OrderedRowGroupBatches.stream(
+                filterOnly.survivors(),
+                survivor -> {
+                    RowRanges selected = survivor.recordEvalRequired()
+                            ? evaluatePositions(filterOnly, survivor, positionPlan, position, retainedChunks)
+                            : survivor.survivingRows().orElse(RowRanges.all(survivor.numRows()));
+                    if (selected.isEmpty()) {
+                        retainedChunks.discard(survivor.index());
+                        return Stream.empty();
+                    }
+                    RowGroupSurvivor outputSurvivor =
+                            new RowGroupSurvivor(survivor.chunks(), Optional.of(selected), false);
+                    ParallelDecodeCoordinator output = filterOnly.decodeSelectedOutput(
+                            outputSurvivor,
+                            outputDecodeSchema,
+                            outputSchema,
+                            outputPlan.synthesizedColumns(),
+                            position,
+                            !survivor.recordEvalRequired(),
+                            retainedChunks);
+                    return BatchPipeline.batches(output, null, outputSchema, leafGate);
+                },
+                runtime.maxConcurrentFetchesPerRead());
+        return batches.onClose(retainedChunks::close);
+    }
+
+    private RowRanges evaluatePositions(
+            ReadPlan plan,
+            RowGroupSurvivor survivor,
+            ProjectionPlan positionPlan,
+            ColumnPath position,
+            RetainedRowGroupChunks retainedChunks) {
+        Optional<MaskedScan> scan = plan.maskedScan(positionPlan.physicalOutputSchema());
+        if (scan.isEmpty()) {
+            throw new IllegalStateException("Late materialization requires a record-level masked scan");
+        }
+        List<io.tileverse.parquetry.internal.read.ScanStages.Stage> stages =
+                scan.orElseThrow().stages().stages();
+        if (stages.size() == 1) {
+            return evaluatePositionStage(plan, survivor, positionPlan, position, retainedChunks);
+        }
+
+        RowRanges selected = survivor.survivingRows().orElseGet(() -> RowRanges.all(survivor.numRows()));
+        LinkedHashSet<Projection.Column> positionColumns = new LinkedHashSet<>();
+        positionColumns.add(new Projection.Column.RowPosition(position, 0L));
+        Projection positionProjection = Projection.of(positionColumns);
+        for (io.tileverse.parquetry.internal.read.ScanStages.Stage stage : stages) {
+            if (selected.isEmpty()) {
+                return selected;
+            }
+            Predicate stagePredicate = new Predicate.And(List.of(
+                    new Predicate.RowIndexExcluded(
+                            position,
+                            new StageRejectedPositions(
+                                    selected, plan.fileOffset(survivor.index()), survivor.numRows())),
+                    stage.predicate()));
+            ProjectionPlan stagePositionPlan =
+                    ProjectionPlan.resolve(footer.fileSchema(), positionProjection, stagePredicate, true);
+            ReadPlan stagePlan = readPlanner.replanForDecode(stagePredicate, stagePositionPlan.scanProjection(), plan);
+            RowGroupSurvivor stageSurvivor = new RowGroupSurvivor(survivor.chunks(), Optional.of(selected), true);
+            selected = evaluatePositionStage(stagePlan, stageSurvivor, stagePositionPlan, position, retainedChunks);
+        }
+        return selected;
+    }
+
+    /** Absolute positions rejected by an earlier physical predicate stage. */
+    private record StageRejectedPositions(RowRanges selected, long base, long rowCount) implements RowPositionSet {
+
+        @Override
+        public boolean contains(long pos) {
+            long relative = pos - base;
+            return relative >= 0 && relative < rowCount && selectedCount(relative, relative + 1) == 0;
+        }
+
+        @Override
+        public boolean intersects(long lo, long hiExclusive) {
+            long from = Math.max(lo, base);
+            long to = Math.min(hiExclusive, base + rowCount);
+            return from < to && selectedCount(from - base, to - base) < to - from;
+        }
+
+        @Override
+        public boolean containsRange(long lo, long hiExclusive) {
+            if (lo >= hiExclusive) {
+                return true;
+            }
+            return lo >= base && hiExclusive <= base + rowCount && selectedCount(lo - base, hiExclusive - base) == 0;
+        }
+
+        @Override
+        public long cardinality() {
+            return rowCount - selected.totalRows();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return cardinality() == 0;
+        }
+
+        private long selectedCount(long from, long to) {
+            long count = 0;
+            for (RowRanges.Range range : selected.ranges()) {
+                long first = Math.max(from, range.first());
+                long lastExclusive = Math.min(to, range.last() + 1);
+                if (first < lastExclusive) {
+                    count += lastExclusive - first;
+                }
+            }
+            return count;
+        }
+    }
+
+    /** Evaluates one semantically independent scan stage and returns its surviving row-group-relative positions. */
+    private RowRanges evaluatePositionStage(
+            ReadPlan plan,
+            RowGroupSurvivor survivor,
+            ProjectionPlan positionPlan,
+            ColumnPath position,
+            RetainedRowGroupChunks retainedChunks) {
+        Optional<MaskedScan> scan = plan.maskedScan(positionPlan.physicalOutputSchema());
+        if (scan.isEmpty()) {
+            throw new IllegalStateException("A physical predicate stage requires a record-level masked scan");
+        }
+        DecodeShape shape =
+                new DecodeShape(scan, BatchForm.LEVELS, false, positionPlan.synthesizedColumns(), Optional.empty());
+        ParallelDecodeCoordinator coordinator =
+                plan.decode(List.of(survivor), shape, retainedChunks, RetainedRowGroupChunks.Mode.CAPTURE);
+        List<RowRanges.Range> ranges = new ArrayList<>();
+        long first = -1L;
+        long last = -1L;
+        try (Stream<ParquetRecordBatch> batches =
+                BatchPipeline.batches(coordinator, null, positionPlan.physicalOutputSchema(), Optional.empty())) {
+            for (ParquetRecordBatch batch : (Iterable<ParquetRecordBatch>) batches::iterator) {
+                try (batch) {
+                    LongVector positions = (LongVector) batch.columns().get(position);
+                    for (int row = 0; row < batch.rowCount(); row++) {
+                        long current = positions.getLong(row) - plan.fileOffset(survivor.index());
+                        if (first < 0L) {
+                            first = last = current;
+                        } else if (current == last + 1L) {
+                            last = current;
+                        } else {
+                            ranges.add(new RowRanges.Range(first, last));
+                            first = last = current;
+                        }
+                    }
+                }
+            }
+        }
+        if (first >= 0L) {
+            ranges.add(new RowRanges.Range(first, last));
+        }
+        return new RowRanges(ranges);
+    }
+
+    private ParquetSchema physicalPartOf(ParquetSchema outputSchema) {
+        Set<ColumnPath> physical = new LinkedHashSet<>();
+        for (ColumnPath leaf : outputSchema.leafColumns()) {
+            if (footer.fileSchema().find(leaf).isPresent()) {
+                physical.add(leaf);
+            }
+        }
+        return footer.fileSchema().project(physical);
+    }
+
+    private ColumnPath lateMaterializationPositionColumn() {
+        String name = "__parquetry_late_row_position";
+        ColumnPath candidate = ColumnPath.of(name);
+        for (int suffix = 0; footer.fileSchema().find(candidate).isPresent(); suffix++) {
+            candidate = ColumnPath.of(name + "_" + suffix);
+        }
+        return candidate;
     }
 
     /**
