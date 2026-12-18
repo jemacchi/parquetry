@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
@@ -718,29 +719,32 @@ public final class ParquetFileReader {
         sharedLeaves.retainAll(ReadPlanner.physicalColumns(predicatePlan.normalized()));
         RetainedRowGroupChunks retainedChunks = new RetainedRowGroupChunks(sharedLeaves);
         Optional<SpatialDecimationGate> leafGate = spatialReadGates.leafGate(options);
-        Stream<ParquetRecordBatch> batches = OrderedRowGroupBatches.stream(
-                filterOnly.survivors(),
-                survivor -> {
-                    RowRanges selected = survivor.recordEvalRequired()
-                            ? evaluatePositions(filterOnly, survivor, positionPlan, position, retainedChunks)
-                            : survivor.survivingRows().orElse(RowRanges.all(survivor.numRows()));
-                    if (selected.isEmpty()) {
-                        retainedChunks.discard(survivor.index());
-                        return Stream.empty();
-                    }
-                    RowGroupSurvivor outputSurvivor =
-                            new RowGroupSurvivor(survivor.chunks(), Optional.of(selected), false);
-                    ParallelDecodeCoordinator output = filterOnly.decodeSelectedOutput(
-                            outputSurvivor,
-                            outputDecodeSchema,
-                            outputSchema,
-                            outputPlan.synthesizedColumns(),
-                            position,
-                            !survivor.recordEvalRequired(),
-                            retainedChunks);
-                    return BatchPipeline.batches(output, null, outputSchema, leafGate);
-                },
-                runtime.maxConcurrentFetchesPerRead());
+        Function<RowGroupSurvivor, Stream<ParquetRecordBatch>> pipeline = survivor -> {
+            RowRanges selected = survivor.recordEvalRequired()
+                    ? evaluatePositions(filterOnly, survivor, positionPlan, position, retainedChunks)
+                    : survivor.survivingRows().orElse(RowRanges.all(survivor.numRows()));
+            if (selected.isEmpty()) {
+                retainedChunks.discard(survivor.index());
+                return Stream.empty();
+            }
+            RowGroupSurvivor outputSurvivor = new RowGroupSurvivor(survivor.chunks(), Optional.of(selected), false);
+            ParallelDecodeCoordinator output = filterOnly.decodeSelectedOutput(
+                    outputSurvivor,
+                    outputDecodeSchema,
+                    outputSchema,
+                    outputPlan.synthesizedColumns(),
+                    position,
+                    !survivor.recordEvalRequired(),
+                    retainedChunks);
+            return BatchPipeline.batches(output, null, outputSchema, leafGate);
+        };
+        // A SpatialReadProbe is explicitly single-use and may be stateful. Run its row groups on the stream's consumer
+        // thread, in file order, so every probe gate and adapter-owned substitute state share that one traversal.
+        // Ordinary reads retain the bounded concurrent fan-out across independent row groups.
+        Stream<ParquetRecordBatch> batches = options.spatialReadProbe().isPresent()
+                ? filterOnly.survivors().stream().flatMap(pipeline)
+                : OrderedRowGroupBatches.stream(
+                        filterOnly.survivors(), pipeline, runtime.maxConcurrentFetchesPerRead());
         return batches.onClose(retainedChunks::close);
     }
 

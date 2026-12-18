@@ -25,9 +25,12 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
@@ -40,6 +43,7 @@ import io.tileverse.parquetry.filter.Bbox;
 import io.tileverse.parquetry.filter.Pred;
 import io.tileverse.parquetry.filter.Predicate;
 import io.tileverse.parquetry.filter.Projection;
+import io.tileverse.parquetry.filter.SpatialReadProbe;
 import io.tileverse.parquetry.filter.Value;
 import io.tileverse.parquetry.format.ColumnMetaData;
 import io.tileverse.parquetry.format.LogicalType;
@@ -151,6 +155,32 @@ class V6ExecutionTest {
             }
             assertThat(source.overlapObserved()).isTrue();
         }
+    }
+
+    @Test
+    void statefulSpatialProbeRunsSequentiallyInPhysicalRowGroupOrder() throws Exception {
+        Path file = write(
+                "stateful-probe.parquet",
+                true,
+                List.of(row(1, Map.of("highway", "a"), 0), row(2, Map.of("highway", "b"), .2)));
+        List<Span> geometry = List.of(span(file, 0, GEOMETRY), span(file, 1, GEOMETRY));
+        StatefulProbe probe = new StatefulProbe();
+        ReadOptions options = ReadOptions.builder()
+                .useStatsFilter(false)
+                .useColumnIndexFilter(false)
+                .useBloomFilter(false)
+                .spatialReadProbe(probe)
+                .build();
+        try (DelayedFirstGeometrySource source =
+                new DelayedFirstGeometrySource(ByteRangeSource.ofFile(file), geometry.getFirst())) {
+            ParquetFileReader reader = open(source);
+            try (Stream<ParquetRecord> rows =
+                    reader.read(spatial(), Projection.ofPhysical(Set.of(ID, GEOMETRY)), options)) {
+                assertThat(rows.map(row -> row.getInt(ID)).toList()).containsExactly(1, 2);
+            }
+        }
+        assertThat(probe.concurrentAccess()).isFalse();
+        assertThat(probe.rowEnvelopes()).containsExactly(0d, .2d);
     }
 
     private ParquetFileReader open(ByteRangeSource source) {
@@ -297,6 +327,96 @@ class V6ExecutionTest {
     }
 
     private record Span(long start, long end) {}
+
+    private static final class StatefulProbe implements SpatialReadProbe {
+        private final AtomicInteger active = new AtomicInteger();
+        private final AtomicBoolean concurrent = new AtomicBoolean();
+        private final AtomicBoolean first = new AtomicBoolean(true);
+        private final CountDownLatch overlappingEntry = new CountDownLatch(1);
+        private final List<Double> rowEnvelopes = new CopyOnWriteArrayList<>();
+
+        @Override
+        public Decision probe(double minX, double minY, double maxX, double maxY) {
+            enter();
+            try {
+                rowEnvelopes.add(minX);
+                return Decision.keep();
+            } finally {
+                active.decrementAndGet();
+            }
+        }
+
+        @Override
+        public Decision probeRegion(double minX, double minY, double maxX, double maxY) {
+            enter();
+            try {
+                return Decision.descend();
+            } finally {
+                active.decrementAndGet();
+            }
+        }
+
+        boolean concurrentAccess() {
+            return concurrent.get();
+        }
+
+        List<Double> rowEnvelopes() {
+            return List.copyOf(rowEnvelopes);
+        }
+
+        private void enter() {
+            if (active.incrementAndGet() > 1) {
+                concurrent.set(true);
+                overlappingEntry.countDown();
+            }
+            if (first.compareAndSet(true, false)) {
+                try {
+                    overlappingEntry.await(1, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+            }
+        }
+    }
+
+    /** Makes a later row group finish first when callers execute the two row groups concurrently. */
+    private record DelayedFirstGeometrySource(ByteRangeSource delegate, Span firstGeometry) implements ByteRangeSource {
+
+        @Override
+        public long size() {
+            return delegate.size();
+        }
+
+        @Override
+        public int read(long offset, MemorySegment dst) {
+            delayIfFirstGeometry(offset, dst.byteSize());
+            return delegate.read(offset, dst);
+        }
+
+        @Override
+        public BatchReadResult readFully(List<RangeRequest> requests) {
+            for (RangeRequest request : requests) {
+                delayIfFirstGeometry(request.range().offset(), request.range().length());
+            }
+            return delegate.readFully(requests);
+        }
+
+        private void delayIfFirstGeometry(long offset, long length) {
+            if (offset >= firstGeometry.end() || firstGeometry.start() >= offset + length) return;
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }
+
+        @Override
+        public void close() {
+            delegate.close();
+        }
+    }
 
     private static final class ConcurrentGeometrySource implements ByteRangeSource {
         private final ByteRangeSource delegate;
