@@ -270,7 +270,7 @@ public final class ParquetFileReader {
         List<RowGroupSurvivor> survivors = plan.survivors();
         ParquetSchema outputSchema = projectionPlan.physicalOutputSchema();
         Optional<MaskedScan> maskedScan = recordLevel ? plan.maskedScan(outputSchema) : Optional.empty();
-        if (maskedScan.isPresent()) {
+        if (maskedScan.isPresent() && needsLateMaterialization(rawPredicate, outputSchema, observation.observing())) {
             Stream<ParquetRecordBatch> batches =
                     lateMaterializedBatches(rawPredicate, plan, projectionPlan, outputSchema, options);
             return new PlannedRows<>(plan.explainPlan(), BatchRows.rows(batches, materializer));
@@ -667,7 +667,7 @@ public final class ParquetFileReader {
         List<RowGroupSurvivor> survivors = plan.survivors();
         ParquetSchema outputSchema = projectionPlan.physicalOutputSchema();
         Optional<MaskedScan> maskedScan = recordLevel ? plan.maskedScan(outputSchema) : Optional.empty();
-        if (maskedScan.isPresent()) {
+        if (maskedScan.isPresent() && needsLateMaterialization(rawPredicate, outputSchema, observation.observing())) {
             Stream<ParquetRecordBatch> batches =
                     lateMaterializedBatches(rawPredicate, plan, projectionPlan, outputSchema, options);
             Stream<ParquetRecordBatch> produced =
@@ -755,6 +755,36 @@ public final class ParquetFileReader {
                 ? filterOnly.survivors().stream().flatMap(pipeline)
                 : OrderedRowGroupBatches.stream(filterOnly.survivors(), pipeline, rowGroupWidth);
         return batches.onClose(retainedChunks::close);
+    }
+
+    /**
+     * Standard filtered reads keep the upstream single-pass path when output and predicate share a leaf, because
+     * splitting them may reacquire partial page runs (including dictionary prefixes). They also keep it while an
+     * observer is attached: the upstream event describes the combined filter/output decode, while independent staged
+     * events cannot be substituted without changing that contract. A disjoint, unobserved output can be deferred.
+     * Spatial predicates require staged acquisition so a covering stage can reject rows before geometry is fetched.
+     */
+    private boolean needsLateMaterialization(Predicate predicate, ParquetSchema outputSchema, boolean observing) {
+        if (containsSpatialPredicate(predicate)) {
+            return true;
+        }
+        if (observing) {
+            return false;
+        }
+        Set<ColumnPath> predicateLeaves = ReadPlanner.physicalColumns(predicate);
+        return physicalPartOf(outputSchema).leafColumns().stream().noneMatch(predicateLeaves::contains);
+    }
+
+    private static boolean containsSpatialPredicate(Predicate predicate) {
+        return switch (predicate) {
+            case Predicate.Spatial _, Predicate.GeometryFilterPredicate _ -> true;
+            case Predicate.And and -> and.children().stream().anyMatch(ParquetFileReader::containsSpatialPredicate);
+            case Predicate.Or or -> or.children().stream().anyMatch(ParquetFileReader::containsSpatialPredicate);
+            case Predicate.Not not -> containsSpatialPredicate(not.child());
+            case Predicate.Quantified quantified -> containsSpatialPredicate(quantified.leaf());
+            case Predicate.MapValue mapValue -> containsSpatialPredicate(mapValue.valuePredicate());
+            default -> false;
+        };
     }
 
     private RowRanges evaluatePositions(
