@@ -117,7 +117,7 @@ public class CountBenchmark {
         source = ByteRangeSource.ofFile(file);
         reader = ParquetFileReader.open(source);
         predicate = predicateFor(path, rows);
-        options = ReadOptions.builder().build();
+        options = BenchmarkReadStrategy.defaults();
     }
 
     @TearDown(Level.Trial)

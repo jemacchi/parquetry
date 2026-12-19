@@ -51,7 +51,6 @@ import io.tileverse.parquetry.columnar.LongVector;
 import io.tileverse.parquetry.columnar.ParquetRecordBatch;
 import io.tileverse.parquetry.data.ParquetFileWriter;
 import io.tileverse.parquetry.data.ParquetRecordBatchBuilder;
-import io.tileverse.parquetry.data.ReadOptions;
 import io.tileverse.parquetry.data.WriteOptions;
 import io.tileverse.parquetry.filter.Predicate;
 import io.tileverse.parquetry.filter.Projection;
@@ -174,7 +173,7 @@ public class DecodeBenchmark {
     public long decode() {
         long[] sink = {0L};
         try (Stream<ParquetRecordBatch> batches =
-                open.reader().readBatches(Predicate.ALWAYS_TRUE, Projection.ALL, ReadOptions.DEFAULTS)) {
+                open.reader().readBatches(Predicate.ALWAYS_TRUE, Projection.ALL, BenchmarkReadStrategy.defaults())) {
             for (ParquetRecordBatch batch : (Iterable<ParquetRecordBatch>) batches::iterator) {
                 try (batch) {
                     sink[0] += foldBatch(batch);

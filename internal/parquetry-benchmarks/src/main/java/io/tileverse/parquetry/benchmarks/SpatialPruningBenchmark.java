@@ -47,7 +47,6 @@ import org.openjdk.jmh.infra.Blackhole;
 
 import io.tileverse.parquetry.data.ParquetFileWriter;
 import io.tileverse.parquetry.data.ParquetRecordBatchBuilder;
-import io.tileverse.parquetry.data.ReadOptions;
 import io.tileverse.parquetry.data.WriteOptions;
 import io.tileverse.parquetry.data.WriteOptions.GeoParquetMetadataMode;
 import io.tileverse.parquetry.data.WriteOptions.RowGroupSize;
@@ -183,7 +182,8 @@ public class SpatialPruningBenchmark {
     /** Reads all rows matching the query bbox and consumes each row's {@code id} through the blackhole. */
     @Benchmark
     public void bboxIntersectsRead(Blackhole bh) {
-        try (Stream<ParquetRecord> rows = open.reader().read(predicate, Projection.ALL, ReadOptions.DEFAULTS)) {
+        try (Stream<ParquetRecord> rows =
+                open.reader().read(predicate, Projection.ALL, BenchmarkReadStrategy.defaults())) {
             rows.forEach(row -> bh.consume(row.getInt(ID_COL)));
         }
     }
