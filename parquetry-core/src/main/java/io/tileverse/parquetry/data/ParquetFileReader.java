@@ -271,7 +271,8 @@ public final class ParquetFileReader {
         ParquetSchema outputSchema = projectionPlan.physicalOutputSchema();
         Optional<MaskedScan> maskedScan = recordLevel ? plan.maskedScan(outputSchema) : Optional.empty();
         if (maskedScan.isPresent()) {
-            Stream<ParquetRecordBatch> batches = lateMaterializedBatches(plan, projectionPlan, outputSchema, options);
+            Stream<ParquetRecordBatch> batches =
+                    lateMaterializedBatches(rawPredicate, plan, projectionPlan, outputSchema, options);
             return new PlannedRows<>(plan.explainPlan(), BatchRows.rows(batches, materializer));
         }
         Predicate recordFilter = (recordLevel && maskedScan.isEmpty()) ? plan.recordFilter() : null;
@@ -667,7 +668,8 @@ public final class ParquetFileReader {
         ParquetSchema outputSchema = projectionPlan.physicalOutputSchema();
         Optional<MaskedScan> maskedScan = recordLevel ? plan.maskedScan(outputSchema) : Optional.empty();
         if (maskedScan.isPresent()) {
-            Stream<ParquetRecordBatch> batches = lateMaterializedBatches(plan, projectionPlan, outputSchema, options);
+            Stream<ParquetRecordBatch> batches =
+                    lateMaterializedBatches(rawPredicate, plan, projectionPlan, outputSchema, options);
             Stream<ParquetRecordBatch> produced =
                     projectionPlan.needsShaping() ? batches.map(projectionPlan::produce) : batches;
             ParquetSchema producedSchema = projectionPlan.producedSchema();
@@ -702,7 +704,11 @@ public final class ParquetFileReader {
      * retained selection state and makes closing the returned stream close the currently active output coordinator.
      */
     private Stream<ParquetRecordBatch> lateMaterializedBatches(
-            ReadPlan predicatePlan, ProjectionPlan outputPlan, ParquetSchema outputSchema, ReadOptions options) {
+            Predicate rawPredicate,
+            ReadPlan predicatePlan,
+            ProjectionPlan outputPlan,
+            ParquetSchema outputSchema,
+            ReadOptions options) {
         ColumnPath position = lateMaterializationPositionColumn();
         LinkedHashSet<Projection.Column> positionColumns = new LinkedHashSet<>();
         positionColumns.add(new Projection.Column.RowPosition(position, 0L));
@@ -721,7 +727,8 @@ public final class ParquetFileReader {
         Optional<SpatialDecimationGate> leafGate = spatialReadGates.leafGate(options);
         Function<RowGroupSurvivor, Stream<ParquetRecordBatch>> pipeline = survivor -> {
             RowRanges selected = survivor.recordEvalRequired()
-                    ? evaluatePositions(filterOnly, survivor, positionPlan, position, retainedChunks)
+                    ? evaluatePositions(
+                            rawPredicate, outputSchema, filterOnly, survivor, positionPlan, position, retainedChunks)
                     : survivor.survivingRows().orElse(RowRanges.all(survivor.numRows()));
             if (selected.isEmpty()) {
                 retainedChunks.discard(survivor.index());
@@ -749,6 +756,8 @@ public final class ParquetFileReader {
     }
 
     private RowRanges evaluatePositions(
+            Predicate rawPredicate,
+            ParquetSchema outputSchema,
             ReadPlan plan,
             RowGroupSurvivor survivor,
             ProjectionPlan positionPlan,
@@ -760,29 +769,38 @@ public final class ParquetFileReader {
         }
         List<io.tileverse.parquetry.internal.read.ScanStages.Stage> stages =
                 scan.orElseThrow().stages().stages();
+        DecodeShape.SpatialPlanning spatialPlanning = new DecodeShape.SpatialPlanning(rawPredicate, outputSchema);
         if (stages.size() == 1) {
-            return evaluatePositionStage(plan, survivor, positionPlan, position, retainedChunks);
+            return evaluatePositionStage(
+                    plan, survivor, positionPlan, position, retainedChunks, Optional.of(spatialPlanning));
         }
 
         RowRanges selected = survivor.survivingRows().orElseGet(() -> RowRanges.all(survivor.numRows()));
         LinkedHashSet<Projection.Column> positionColumns = new LinkedHashSet<>();
         positionColumns.add(new Projection.Column.RowPosition(position, 0L));
         Projection positionProjection = Projection.of(positionColumns);
+        boolean firstStage = true;
         for (io.tileverse.parquetry.internal.read.ScanStages.Stage stage : stages) {
             if (selected.isEmpty()) {
                 return selected;
             }
-            Predicate stagePredicate = new Predicate.And(List.of(
-                    new Predicate.RowIndexExcluded(
-                            position,
-                            new StageRejectedPositions(
-                                    selected, plan.fileOffset(survivor.index()), survivor.numRows())),
-                    stage.predicate()));
+            Predicate stagePredicate = selected.totalRows() == survivor.numRows()
+                    ? stage.predicate()
+                    : new Predicate.And(List.of(
+                            new Predicate.RowIndexExcluded(
+                                    position,
+                                    new StageRejectedPositions(
+                                            selected, plan.fileOffset(survivor.index()), survivor.numRows())),
+                            stage.predicate()));
             ProjectionPlan stagePositionPlan =
                     ProjectionPlan.resolve(footer.fileSchema(), positionProjection, stagePredicate, true);
             ReadPlan stagePlan = readPlanner.replanForDecode(stagePredicate, stagePositionPlan.scanProjection(), plan);
             RowGroupSurvivor stageSurvivor = new RowGroupSurvivor(survivor.chunks(), Optional.of(selected), true);
-            selected = evaluatePositionStage(stagePlan, stageSurvivor, stagePositionPlan, position, retainedChunks);
+            Optional<DecodeShape.SpatialPlanning> planning =
+                    firstStage ? Optional.of(spatialPlanning) : Optional.empty();
+            selected = evaluatePositionStage(
+                    stagePlan, stageSurvivor, stagePositionPlan, position, retainedChunks, planning);
+            firstStage = false;
         }
         return selected;
     }
@@ -840,13 +858,14 @@ public final class ParquetFileReader {
             RowGroupSurvivor survivor,
             ProjectionPlan positionPlan,
             ColumnPath position,
-            RetainedRowGroupChunks retainedChunks) {
+            RetainedRowGroupChunks retainedChunks,
+            Optional<DecodeShape.SpatialPlanning> spatialPlanning) {
         Optional<MaskedScan> scan = plan.maskedScan(positionPlan.physicalOutputSchema());
         if (scan.isEmpty()) {
             throw new IllegalStateException("A physical predicate stage requires a record-level masked scan");
         }
         DecodeShape shape =
-                new DecodeShape(scan, BatchForm.LEVELS, false, positionPlan.synthesizedColumns(), Optional.empty());
+                new DecodeShape(scan, BatchForm.LEVELS, false, positionPlan.synthesizedColumns(), spatialPlanning);
         ParallelDecodeCoordinator coordinator =
                 plan.decode(List.of(survivor), shape, retainedChunks, RetainedRowGroupChunks.Mode.CAPTURE);
         List<RowRanges.Range> ranges = new ArrayList<>();

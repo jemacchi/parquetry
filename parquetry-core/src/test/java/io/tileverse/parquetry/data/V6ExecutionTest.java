@@ -90,6 +90,47 @@ class V6ExecutionTest {
     }
 
     @Test
+    void aPartiallyFetchedGeometryChunkIsNotReusedAsACompleteChunk() throws Exception {
+        Path file = write(
+                "partial-retention.parquet",
+                false,
+                List.of(row(1, Map.of("highway", "a"), 0), row(2, Map.of("highway", "b"), 5)));
+        Span geometry = span(file, 0, GEOMETRY);
+        try (RecordingByteRangeSource source = new RecordingByteRangeSource(ByteRangeSource.ofFile(file))) {
+            ParquetFileReader reader = open(source);
+            source.reset();
+            Predicate predicate = Pred.col(GEOMETRY).bboxIntersects(QUERY);
+            try (Stream<ParquetRecord> rows = reader.read(
+                    predicate,
+                    Projection.ofPhysical(Set.of(ID, GEOMETRY)),
+                    ReadOptions.builder().build())) {
+                assertThat(rows.map(row -> row.getInt(ID)).toList()).containsExactly(1);
+            }
+            assertThat(source.readCountIn(geometry.start(), geometry.end()))
+                    .as("the partial predicate fetch is not published as a complete reusable chunk")
+                    .isGreaterThan(1);
+        }
+    }
+
+    @Test
+    void lateMaterializationOffersAcceptedUnitsToTheSpatialProbe() throws Exception {
+        Path file = write(
+                "late-spatial-planning.parquet",
+                false,
+                List.of(row(1, Map.of("highway", "a"), 0), row(2, Map.of("highway", "b"), .2)));
+        SubstitutingProbe probe = new SubstitutingProbe();
+        ReadOptions options = ReadOptions.builder().spatialReadProbe(probe).build();
+        try (ByteRangeSource source = ByteRangeSource.ofFile(file)) {
+            ParquetFileReader reader = open(source);
+            try (Stream<ParquetRecord> rows = reader.read(
+                    Pred.col(GEOMETRY).bboxIntersects(QUERY), Projection.ofPhysical(Set.of(ID, GEOMETRY)), options)) {
+                assertThat(rows).isEmpty();
+            }
+        }
+        assertThat(probe.substitutes()).isPositive();
+    }
+
+    @Test
     void independentRowGroupsOverlapAndResultsRemainOrdered() throws Exception {
         Path file = write(
                 "concurrent.parquet",
@@ -377,6 +418,30 @@ class V6ExecutionTest {
                     throw new IllegalStateException(e);
                 }
             }
+        }
+    }
+
+    private static final class SubstitutingProbe implements SpatialReadProbe {
+        private int substitutes;
+
+        @Override
+        public Decision probe(double minX, double minY, double maxX, double maxY) {
+            return Decision.keep();
+        }
+
+        @Override
+        public Decision probeRegion(double minX, double minY, double maxX, double maxY) {
+            return Decision.descend();
+        }
+
+        @Override
+        public Decision probeAcceptedRegion(double minX, double minY, double maxX, double maxY) {
+            substitutes++;
+            return Decision.substitute();
+        }
+
+        int substitutes() {
+            return substitutes;
         }
     }
 

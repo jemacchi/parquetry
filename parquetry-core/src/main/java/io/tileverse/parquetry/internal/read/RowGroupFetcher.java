@@ -249,7 +249,7 @@ public final class RowGroupFetcher {
             learnFrom(survivor, plan, placed);
             RowGroupFetch fetched = new RowGroupFetch(List.of(buffer), columns, reservation, fetchNanos);
             if (retentionMode == RetainedRowGroupChunks.Mode.CAPTURE && retainedChunks != null) {
-                retainedChunks.capture(survivor.index(), fetched);
+                retainedChunks.capture(survivor.index(), fetched, completeChunkPaths(plan, survivor.chunks()));
             }
             RowGroupFetch combined = RowGroupFetch.combine(fetched, retained);
             if (retained == null) {
@@ -265,6 +265,18 @@ public final class RowGroupFetcher {
             reservation.release();
             throw e;
         }
+    }
+
+    /** Columns whose planned range is the complete physical chunk and is therefore safe to reuse without a mask. */
+    private static Set<ColumnPath> completeChunkPaths(FetchPlan plan, RowGroupChunks chunks) {
+        Set<ColumnPath> complete = new HashSet<>();
+        for (FetchUnit unit : plan.units()) {
+            ChunkMeta meta = requireMeta(chunks, unit.path());
+            if (unit.fileOffset() == meta.chunkStart() && unit.length() == meta.totalCompressedSize()) {
+                complete.add(unit.path());
+            }
+        }
+        return complete;
     }
 
     /**

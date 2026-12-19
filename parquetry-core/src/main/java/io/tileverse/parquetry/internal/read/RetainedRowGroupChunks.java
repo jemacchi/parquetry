@@ -37,8 +37,10 @@ public final class RetainedRowGroupChunks implements AutoCloseable {
         this.paths = Set.copyOf(paths);
     }
 
-    synchronized void capture(int rowGroup, RowGroupFetch fetch) {
-        RowGroupFetch held = fetch.retain(paths);
+    synchronized void capture(int rowGroup, RowGroupFetch fetch, Set<ColumnPath> completePaths) {
+        Set<ColumnPath> reusable = new java.util.HashSet<>(paths);
+        reusable.retainAll(completePaths);
+        RowGroupFetch held = fetch.retain(reusable);
         if (held != null) {
             RowGroupFetch previous = retained.put(rowGroup, held);
             if (previous != null) previous.close();
