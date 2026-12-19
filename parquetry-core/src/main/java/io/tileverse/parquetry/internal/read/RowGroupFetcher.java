@@ -246,10 +246,13 @@ public final class RowGroupFetcher {
             List<FetchedColumnChunk> columns =
                     sliceColumns(placedByColumn, survivor.chunks(), dictionariesLeftOut, retainedPaths);
             long fetchNanos = wantsTimings ? System.nanoTime() - startNanos : 0L;
-            learnFrom(survivor, plan, placed);
+            List<WholeChunk> completeChunks = completeChunks(placed, survivor.chunks());
+            learnFrom(survivor, completeChunks);
             RowGroupFetch fetched = new RowGroupFetch(List.of(buffer), columns, reservation, fetchNanos);
             if (retentionMode == RetainedRowGroupChunks.Mode.CAPTURE && retainedChunks != null) {
-                retainedChunks.capture(survivor.index(), fetched, completeChunkPaths(plan, survivor.chunks()));
+                Set<ColumnPath> completePaths =
+                        completeChunks.stream().map(WholeChunk::path).collect(java.util.stream.Collectors.toSet());
+                retainedChunks.capture(survivor.index(), fetched, completePaths);
             }
             RowGroupFetch combined = RowGroupFetch.combine(fetched, retained);
             if (retained == null) {
@@ -267,13 +270,13 @@ public final class RowGroupFetcher {
         }
     }
 
-    /** Columns whose planned range is the complete physical chunk and is therefore safe to reuse without a mask. */
-    private static Set<ColumnPath> completeChunkPaths(FetchPlan plan, RowGroupChunks chunks) {
-        Set<ColumnPath> complete = new HashSet<>();
-        for (FetchUnit unit : plan.units()) {
-            ChunkMeta meta = requireMeta(chunks, unit.path());
-            if (unit.fileOffset() == meta.chunkStart() && unit.length() == meta.totalCompressedSize()) {
-                complete.add(unit.path());
+    /** Physically complete chunks, safe both to retain and to scan for learned page metadata. */
+    private static List<WholeChunk> completeChunks(List<PlacedUnit> placed, RowGroupChunks chunks) {
+        List<WholeChunk> complete = new ArrayList<>();
+        for (PlacedUnit unit : placed) {
+            ChunkMeta meta = requireMeta(chunks, unit.unit().path());
+            if (unit.unit().fileOffset() == meta.chunkStart() && unit.unit().length() == meta.totalCompressedSize()) {
+                complete.add(new WholeChunk(unit.unit().path(), meta, unit.bytes()));
             }
         }
         return complete;
@@ -445,25 +448,12 @@ public final class RowGroupFetcher {
         return runs;
     }
 
-    /**
-     * Hands the chunks of {@code survivor} to the learner, when the plan was built without a mask and the learner may
-     * learn the row group. Each unit of such a plan is one chunk, read from its first byte. The fetch reports its time
-     * without this pass.
-     */
-    private void learnFrom(RowGroupSurvivor survivor, FetchPlan plan, List<PlacedUnit> placed) {
-        if (!plan.unmasked() || !learner.learns(survivor.index())) {
+    /** Hands physically complete chunks to the learner, independently of whether the logical plan carried a mask. */
+    private void learnFrom(RowGroupSurvivor survivor, List<WholeChunk> completeChunks) {
+        if (completeChunks.isEmpty() || !learner.learns(survivor.index())) {
             return;
         }
-        learner.learn(survivor, wholeChunksOf(placed, survivor.chunks()));
-    }
-
-    private static List<WholeChunk> wholeChunksOf(List<PlacedUnit> placed, RowGroupChunks chunks) {
-        List<WholeChunk> wholeChunks = new ArrayList<>(placed.size());
-        for (PlacedUnit placedUnit : placed) {
-            ColumnPath path = placedUnit.unit().path();
-            wholeChunks.add(new WholeChunk(path, requireMeta(chunks, path), placedUnit.bytes()));
-        }
-        return wholeChunks;
+        learner.learn(survivor, completeChunks);
     }
 
     private static void closeQuietly(Pooled buffer) {

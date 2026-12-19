@@ -348,6 +348,15 @@ public final class RowGroupChunks {
         return pageLocationsMemo.computeIfAbsent(path, this::loadPageLocations);
     }
 
+    /** Makes a newly stored learned index visible to later plans sharing this row-group view. */
+    synchronized void refreshLearnedPageIndex(ColumnPath path) {
+        Optional<ChunkMeta> chunk = chunk(path);
+        if (chunk.isPresent() && chunk.orElseThrow().offsetIndexOffset().isEmpty()) {
+            pageIndexMemo.remove(path);
+            pageLocationsMemo.remove(path);
+        }
+    }
+
     /** The memoized bloom filter input (kind + filter), or empty when absent or unreadable. */
     public synchronized Optional<ColumnBloom> bloom(ColumnPath path) {
         return bloomMemo.computeIfAbsent(path, this::loadBloom);

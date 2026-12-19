@@ -748,10 +748,12 @@ public final class ParquetFileReader {
         // A SpatialReadProbe is explicitly single-use and may be stateful. Run its row groups on the stream's consumer
         // thread, in file order, so every probe gate and adapter-owned substitute state share that one traversal.
         // Ordinary reads retain the bounded concurrent fan-out across independent row groups.
+        int rowGroupWidth = runtime.prefetchDepth() == 0 && runtime.maxDecodeAhead() == 0
+                ? 1
+                : runtime.maxConcurrentFetchesPerRead();
         Stream<ParquetRecordBatch> batches = options.spatialReadProbe().isPresent()
                 ? filterOnly.survivors().stream().flatMap(pipeline)
-                : OrderedRowGroupBatches.stream(
-                        filterOnly.survivors(), pipeline, runtime.maxConcurrentFetchesPerRead());
+                : OrderedRowGroupBatches.stream(filterOnly.survivors(), pipeline, rowGroupWidth);
         return batches.onClose(retainedChunks::close);
     }
 

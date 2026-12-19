@@ -274,10 +274,14 @@ final class ReadPlan {
         RowGroupSurvivor full = new RowGroupSurvivor(selected.chunks(), Optional.empty(), true);
         List<RowGroupSurvivor> one = List.of(full);
         List<RowPositionSynthesis> positions = rowPositionSyntheses(one, allPositions);
+        Optional<RowMask> outputMask =
+                options.useColumnIndexFilter() && RowMasks.allFlat(fileSchema, outputDecodeSchema.leafColumns())
+                        ? RowMasks.maskFor(selected.chunks(), selectedRows, outputDecodeSchema.leafColumns())
+                        : Optional.empty();
         return readResources.newDecodeCoordinator(
                 one,
                 outputDecodeSchema,
-                List.of(Optional.empty()),
+                List.of(outputMask),
                 options,
                 Optional.of(scan),
                 BatchForm.LEVELS,
