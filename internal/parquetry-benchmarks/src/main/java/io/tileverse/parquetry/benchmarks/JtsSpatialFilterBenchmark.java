@@ -50,7 +50,6 @@ import org.openjdk.jmh.infra.Blackhole;
 
 import io.tileverse.parquetry.data.ParquetFileWriter;
 import io.tileverse.parquetry.data.ParquetRecordBatchBuilder;
-import io.tileverse.parquetry.data.ReadOptions;
 import io.tileverse.parquetry.data.WriteOptions;
 import io.tileverse.parquetry.data.WriteOptions.GeoParquetMetadataMode;
 import io.tileverse.parquetry.data.WriteOptions.RowGroupSize;
@@ -361,11 +360,12 @@ public class JtsSpatialFilterBenchmark {
     private void readAndConsume(Predicate predicate, Blackhole bh) {
         if (output == OutputForm.JTS) {
             try (Stream<Map<ColumnPath, Object>> rows =
-                    open.reader().read(predicate, Projection.ALL, jtsMaterializer, ReadOptions.DEFAULTS)) {
+                    open.reader().read(predicate, Projection.ALL, jtsMaterializer, BenchmarkReadStrategy.defaults())) {
                 rows.forEach(row -> consumeJts(row, bh));
             }
         } else {
-            try (Stream<ParquetRecord> rows = open.reader().read(predicate, Projection.ALL, ReadOptions.DEFAULTS)) {
+            try (Stream<ParquetRecord> rows =
+                    open.reader().read(predicate, Projection.ALL, BenchmarkReadStrategy.defaults())) {
                 rows.forEach(row -> bh.consume(row.getInt(ID_COL)));
             }
         }
@@ -388,13 +388,14 @@ public class JtsSpatialFilterBenchmark {
      */
     private void runAppSideFilter(Blackhole bh) {
         if (output == OutputForm.JTS) {
-            try (Stream<Map<ColumnPath, Object>> rows =
-                    open.reader().read(bboxPredicate, Projection.ALL, jtsMaterializer, ReadOptions.DEFAULTS)) {
+            try (Stream<Map<ColumnPath, Object>> rows = open.reader()
+                    .read(bboxPredicate, Projection.ALL, jtsMaterializer, BenchmarkReadStrategy.defaults())) {
                 rows.filter(row -> appSideFilter.matches((Geometry) row.get(GEOMETRY_COL)))
                         .forEach(row -> consumeJts(row, bh));
             }
         } else {
-            try (Stream<ParquetRecord> rows = open.reader().read(bboxPredicate, Projection.ALL, ReadOptions.DEFAULTS)) {
+            try (Stream<ParquetRecord> rows =
+                    open.reader().read(bboxPredicate, Projection.ALL, BenchmarkReadStrategy.defaults())) {
                 rows.filter(this::appSideMatchesGeometry).forEach(row -> bh.consume(row.getInt(ID_COL)));
             }
         }

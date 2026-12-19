@@ -132,6 +132,7 @@ class ExplicitSpatialCoveringExecutionTest {
                 .useStatsFilter(false)
                 .useColumnIndexFilter(false)
                 .useBloomFilter(false)
+                .readStrategy(ReadStrategy.STAGED)
                 .build();
     }
 

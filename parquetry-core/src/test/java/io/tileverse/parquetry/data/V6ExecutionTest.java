@@ -103,7 +103,7 @@ class V6ExecutionTest {
             try (Stream<ParquetRecord> rows = reader.read(
                     predicate,
                     Projection.ofPhysical(Set.of(ID, GEOMETRY)),
-                    ReadOptions.builder().build())) {
+                    ReadOptions.builder().readStrategy(ReadStrategy.STAGED).build())) {
                 assertThat(rows.map(row -> row.getInt(ID)).toList()).containsExactly(1);
             }
             assertThat(source.readCountIn(geometry.start(), geometry.end()))
@@ -119,7 +119,10 @@ class V6ExecutionTest {
                 false,
                 List.of(row(1, Map.of("highway", "a"), 0), row(2, Map.of("highway", "b"), .2)));
         SubstitutingProbe probe = new SubstitutingProbe();
-        ReadOptions options = ReadOptions.builder().spatialReadProbe(probe).build();
+        ReadOptions options = ReadOptions.builder()
+                .readStrategy(ReadStrategy.STAGED)
+                .spatialReadProbe(probe)
+                .build();
         try (ByteRangeSource source = ByteRangeSource.ofFile(file)) {
             ParquetFileReader reader = open(source);
             try (Stream<ParquetRecord> rows = reader.read(
@@ -143,6 +146,31 @@ class V6ExecutionTest {
                 assertThat(rows.map(row -> row.getInt(ID)).toList()).containsExactly(1, 2);
             }
             assertThat(source.overlapObserved()).isTrue();
+        }
+    }
+
+    @Test
+    void singlePassIsDefaultAndKeepsTheOriginalEagerAcquisition() throws Exception {
+        Path file = write(
+                "single-pass-default.parquet",
+                true,
+                List.of(row(1, Map.of("name", "highway"), 0), row(2, Map.of("highway", "service"), .2)));
+        Span rejectedGeometry = span(file, 0, GEOMETRY);
+        Predicate mapGet = new Predicate.MapValue(
+                TAGS,
+                TAG_KEY,
+                new Value.StringVal("highway"),
+                Pred.col(TAG_VALUE).eq("service"));
+        try (RecordingByteRangeSource source = new RecordingByteRangeSource(ByteRangeSource.ofFile(file))) {
+            ParquetFileReader reader = open(source);
+            source.reset();
+            try (Stream<ParquetRecord> rows =
+                    reader.read(mapGet.and(spatial()), Projection.ofPhysical(Set.of(ID)), ReadOptions.DEFAULTS)) {
+                assertThat(rows.map(row -> row.getInt(ID)).toList()).containsExactly(2);
+            }
+            assertThat(source.readAnyByteIn(rejectedGeometry.start(), rejectedGeometry.end()))
+                    .as("the default preserves the original single-pass physical projection")
+                    .isTrue();
         }
     }
 
@@ -191,7 +219,7 @@ class V6ExecutionTest {
             try (Stream<ParquetRecord> rows = reader.read(
                     spatial(),
                     Projection.ofPhysical(Set.of(ID)),
-                    ReadOptions.builder().build())) {
+                    ReadOptions.builder().readStrategy(ReadStrategy.STAGED).build())) {
                 assertThat(rows.map(row -> row.getInt(ID)).toList()).containsExactly(1, 2, 3, 4, 5, 6, 7, 8);
             }
             assertThat(source.overlapObserved()).isTrue();
@@ -207,6 +235,7 @@ class V6ExecutionTest {
         List<Span> geometry = List.of(span(file, 0, GEOMETRY), span(file, 1, GEOMETRY));
         StatefulProbe probe = new StatefulProbe();
         ReadOptions options = ReadOptions.builder()
+                .readStrategy(ReadStrategy.STAGED)
                 .useStatsFilter(false)
                 .useColumnIndexFilter(false)
                 .useBloomFilter(false)
@@ -239,6 +268,7 @@ class V6ExecutionTest {
 
     private static ReadOptions recordOnly() {
         return ReadOptions.builder()
+                .readStrategy(ReadStrategy.STAGED)
                 .useStatsFilter(false)
                 .useColumnIndexFilter(false)
                 .useBloomFilter(false)

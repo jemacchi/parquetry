@@ -270,7 +270,9 @@ public final class ParquetFileReader {
         List<RowGroupSurvivor> survivors = plan.survivors();
         ParquetSchema outputSchema = projectionPlan.physicalOutputSchema();
         Optional<MaskedScan> maskedScan = recordLevel ? plan.maskedScan(outputSchema) : Optional.empty();
-        if (maskedScan.isPresent() && needsLateMaterialization(rawPredicate, outputSchema, observation.observing())) {
+        if (maskedScan.isPresent()
+                && options.readStrategy() == ReadStrategy.STAGED
+                && needsLateMaterialization(rawPredicate, outputSchema, observation.observing())) {
             Stream<ParquetRecordBatch> batches =
                     lateMaterializedBatches(rawPredicate, plan, projectionPlan, outputSchema, options);
             return new PlannedRows<>(plan.explainPlan(), BatchRows.rows(batches, materializer));
@@ -667,7 +669,9 @@ public final class ParquetFileReader {
         List<RowGroupSurvivor> survivors = plan.survivors();
         ParquetSchema outputSchema = projectionPlan.physicalOutputSchema();
         Optional<MaskedScan> maskedScan = recordLevel ? plan.maskedScan(outputSchema) : Optional.empty();
-        if (maskedScan.isPresent() && needsLateMaterialization(rawPredicate, outputSchema, observation.observing())) {
+        if (maskedScan.isPresent()
+                && options.readStrategy() == ReadStrategy.STAGED
+                && needsLateMaterialization(rawPredicate, outputSchema, observation.observing())) {
             Stream<ParquetRecordBatch> batches =
                     lateMaterializedBatches(rawPredicate, plan, projectionPlan, outputSchema, options);
             Stream<ParquetRecordBatch> produced =

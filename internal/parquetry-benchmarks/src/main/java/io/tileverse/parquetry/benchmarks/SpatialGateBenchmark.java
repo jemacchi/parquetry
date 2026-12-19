@@ -47,7 +47,6 @@ import org.openjdk.jmh.infra.Blackhole;
 
 import io.tileverse.parquetry.data.ParquetFileWriter;
 import io.tileverse.parquetry.data.ParquetRecordBatchBuilder;
-import io.tileverse.parquetry.data.ReadOptions;
 import io.tileverse.parquetry.data.WriteOptions;
 import io.tileverse.parquetry.data.WriteOptions.GeoParquetMetadataMode;
 import io.tileverse.parquetry.data.WriteOptions.RowGroupSize;
@@ -188,7 +187,8 @@ public class SpatialGateBenchmark {
     @Benchmark
     public void read(Blackhole bh) {
         Predicate predicate = "on".equals(gate) ? onPredicate : offPredicate;
-        try (Stream<ParquetRecord> rows = open.reader().read(predicate, Projection.ALL, ReadOptions.DEFAULTS)) {
+        try (Stream<ParquetRecord> rows =
+                open.reader().read(predicate, Projection.ALL, BenchmarkReadStrategy.defaults())) {
             rows.forEach(row -> {
                 bh.consume(row.getInt(ID_COL));
                 bh.consume(row.getInt(SyntheticParquet.valueColumn(0)));

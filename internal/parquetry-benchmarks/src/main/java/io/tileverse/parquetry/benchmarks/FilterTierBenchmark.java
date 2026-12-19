@@ -100,7 +100,7 @@ public class FilterTierBenchmark {
         }
 
         ReadOptions toReadOptions() {
-            return ReadOptions.builder()
+            return BenchmarkReadStrategy.builder()
                     .useStatsFilter(stats)
                     .useColumnIndexFilter(columnIndex)
                     .useBloomFilter(bloom)

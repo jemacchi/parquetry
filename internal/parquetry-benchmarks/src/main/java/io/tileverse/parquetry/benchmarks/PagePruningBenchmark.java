@@ -121,7 +121,9 @@ public class PagePruningBenchmark {
                 .gtEq(predicateLow)
                 .and(Pred.col(SyntheticParquet.ID).ltEq(predicateHigh));
         projection = Projection.ALL;
-        options = ReadOptions.builder().useColumnIndexFilter(useColumnIndex).build();
+        options = BenchmarkReadStrategy.builder()
+                .useColumnIndexFilter(useColumnIndex)
+                .build();
     }
 
     @TearDown(Level.Trial)
